@@ -317,6 +317,164 @@ def afficher_courbe_et_calcul(df, col_date, col_valeur, titre, unite="", fenetre
     m3.metric("Z-score perso", z_txt, delta=delta_txt)
     m4.metric("Tendance", tendance_txt, delta=statut_z)
 
+# ==========================================
+# --- ALERTES AVANCÉES PRÉVENTION BLESSURE ---
+# ==========================================
+def analyser_alertes_avancees(df_forme, df_seances, df_soir):
+    alertes = []
+
+    df_jour_c = pd.DataFrame()
+    if not df_seances.empty and "Date" in df_seances.columns and "Charge" in df_seances.columns:
+        ds = df_seances.copy()
+        ds["Date_dt"] = pd.to_datetime(ds["Date"], errors="coerce")
+        ds["Charge"] = pd.to_numeric(ds["Charge"].astype(str).str.replace(",", "."), errors="coerce")
+        ds = ds.dropna(subset=["Date_dt", "Charge"])
+        if not ds.empty:
+            df_jour_c = ds.groupby("Date_dt")["Charge"].sum().sort_index()
+            idx = pd.date_range(start=df_jour_c.index.min(), end=pd.to_datetime(date.today()))
+            df_jour_c = df_jour_c.reindex(idx, fill_value=0.0)
+
+    # 1. ACWR (Aiguë 7j / Chronique 28j)
+    if len(df_jour_c) >= 14:
+        aigue_7j = df_jour_c.tail(7).sum()
+        nb_jours_chrono = min(28, len(df_jour_c))
+        chrono_hebdo = df_jour_c.tail(nb_jours_chrono).mean() * 7
+        if chrono_hebdo > 0:
+            acwr = aigue_7j / chrono_hebdo
+            if acwr > 1.5:
+                alertes.append({"niveau": "rouge", "titre": "ACWR (Aiguë / Chronique)", "valeur": f"{acwr:.2f}", "detail": f"Surcharge critique : 7j = {aigue_7j:.0f} u vs moy. hebdo {nb_jours_chrono}j = {chrono_hebdo:.0f} u."})
+            elif acwr >= 1.3:
+                alertes.append({"niveau": "orange", "titre": "ACWR (Aiguë / Chronique)", "valeur": f"{acwr:.2f}", "detail": f"Hausse rapide de charge : 7j = {aigue_7j:.0f} u vs moy. hebdo {nb_jours_chrono}j = {chrono_hebdo:.0f} u."})
+            elif acwr < 0.8:
+                alertes.append({"niveau": "orange", "titre": "ACWR (Aiguë / Chronique)", "valeur": f"{acwr:.2f}", "detail": f"Sous-charge marquée ({aigue_7j:.0f} u vs {chrono_hebdo:.0f} u). Attention au désentraînement."})
+            else:
+                alertes.append({"niveau": "ok", "titre": "ACWR (Aiguë / Chronique)", "valeur": f"{acwr:.2f}", "detail": "Zone optimale de progression (0,8 à 1,3)."})
+    else:
+        alertes.append({"niveau": "info", "titre": "ACWR (Aiguë / Chronique)", "valeur": "N/C", "detail": "Minimum 14 jours d'historique de charge requis."})
+
+    # 2. Monotonie & Contrainte (Foster 7j)
+    if len(df_jour_c) >= 7:
+        c7 = df_jour_c.tail(7)
+        moy7 = c7.mean()
+        std7 = c7.std(ddof=0)
+        somme7 = c7.sum()
+        if std7 > 0:
+            monotonie = moy7 / std7
+            strain_foster = somme7 * monotonie
+            if monotonie > 2.0:
+                alertes.append({"niveau": "rouge", "titre": "Monotonie (Foster 7j)", "valeur": f"{monotonie:.2f}", "detail": f"Manque critique de récupération (Strain = {strain_foster:.0f} u). Alterner jours forts / légers."})
+            elif monotonie > 1.5:
+                alertes.append({"niveau": "orange", "titre": "Monotonie (Foster 7j)", "valeur": f"{monotonie:.2f}", "detail": f"Charge trop répétitive (Strain = {strain_foster:.0f} u). Prévoir une journée allégée."})
+            else:
+                alertes.append({"niveau": "ok", "titre": "Monotonie (Foster 7j)", "valeur": f"{monotonie:.2f}", "detail": f"Bonne alternance haut/bas (Strain = {strain_foster:.0f} u)."})
+        else:
+            alertes.append({"niveau": "info", "titre": "Monotonie (Foster 7j)", "valeur": "N/C", "detail": "Écart-type nul sur les 7 derniers jours."})
+
+    # 3. Persistance VFC basse & hausse FC Repos (WHOOP)
+    col_fc = "Whoop_FCMin" if "Whoop_FCMin" in df_forme.columns else "Whoop_FC"
+    if not df_forme.empty and "Whoop_VFC" in df_forme.columns and col_fc in df_forme.columns:
+        dw = df_forme.copy()
+        dw["Date_dt"] = pd.to_datetime(dw["Date"], errors="coerce")
+        dw["VFC"] = pd.to_numeric(dw["Whoop_VFC"].astype(str).str.replace(",", "."), errors="coerce")
+        dw["FC"] = pd.to_numeric(dw[col_fc].astype(str).str.replace(",", "."), errors="coerce")
+        dw = dw.dropna(subset=["Date_dt"]).sort_values("Date_dt")
+        dw_vfc = dw[dw["VFC"] > 0].groupby("Date_dt")["VFC"].mean().sort_index()
+        dw_fc = dw[dw["FC"] > 0].groupby("Date_dt")["FC"].mean().sort_index()
+
+        if len(dw_vfc) >= 7:
+            vfc_moy21 = dw_vfc.tail(21).mean()
+            vfc_std21 = dw_vfc.tail(21).std()
+            vfc_z = (dw_vfc - vfc_moy21) / vfc_std21 if vfc_std21 > 0 else pd.Series(dtype=float)
+
+            jours_vfc_basse = int((vfc_z.tail(3) <= -1.0).sum()) if not vfc_z.empty else 0
+            jours_fc_haute = 0
+            if len(dw_fc) >= 7:
+                fc_moy21 = dw_fc.tail(21).mean()
+                fc_std21 = dw_fc.tail(21).std()
+                if fc_std21 > 0:
+                    fc_z = (dw_fc - fc_moy21) / fc_std21
+                    jours_fc_haute = int((fc_z.tail(3) >= 1.0).sum())
+
+            if jours_vfc_basse >= 3 and jours_fc_haute >= 2:
+                alertes.append({"niveau": "rouge", "titre": "Fatigue Nerveuse (VFC / FC Repos)", "valeur": f"VFC {jours_vfc_basse}/3j | FC {jours_fc_haute}/3j", "detail": "VFC basse ET FC repos en hausse persistante. Risque élevé de fatigue centrale."})
+            elif jours_vfc_basse >= 2:
+                alertes.append({"niveau": "orange", "titre": "Fatigue Nerveuse (VFC / FC Repos)", "valeur": f"VFC {jours_vfc_basse}/3j", "detail": "VFC sous la baseline (< -1 σ) plusieurs matins d'affilée. Alléger l'intensité."})
+            else:
+                alertes.append({"niveau": "ok", "titre": "Fatigue Nerveuse (VFC / FC Repos)", "valeur": "Stable", "detail": "Réponse parasympathique dans la norme habituelle."})
+        else:
+            alertes.append({"niveau": "info", "titre": "Fatigue Nerveuse (VFC / FC Repos)", "valeur": "N/C", "detail": "Minimum 7 matins avec VFC > 0 requis."})
+
+    # 4. Dissociation Forme vs Charge
+    if not df_forme.empty and "Score_Forme" in df_forme.columns and len(df_jour_c) >= 7:
+        df_f = df_forme.copy()
+        df_f["Date_dt"] = pd.to_datetime(df_f["Date"], errors="coerce")
+        df_f["Score"] = pd.to_numeric(df_f["Score_Forme"].astype(str).str.replace(",", "."), errors="coerce")
+        df_f = df_f.dropna(subset=["Date_dt", "Score"]).groupby("Date_dt")["Score"].mean().sort_index()
+        if len(df_f) >= 5:
+            f_std = df_f.tail(14).std()
+            c_std = df_jour_c.tail(21).std()
+            if f_std > 0 and c_std > 0:
+                f_z = (df_f - df_f.tail(14).mean()) / f_std
+                c_z = (df_jour_c - df_jour_c.tail(21).mean()) / c_std
+                df_croise = pd.DataFrame({"zf": f_z, "zc": c_z}).dropna().tail(3)
+                nb_conflits = int(((df_croise["zf"] <= -1.0) & (df_croise["zc"] >= 1.0)).sum())
+                if nb_conflits >= 2:
+                    alertes.append({"niveau": "rouge", "titre": "Dissociation Forme vs Charge", "valeur": f"{nb_conflits}/3 jours", "detail": "Grosse charge maintenue malgré une forme en baisse. Scénario critique de blessure."})
+                elif nb_conflits == 1:
+                    alertes.append({"niveau": "orange", "titre": "Dissociation Forme vs Charge", "valeur": "1/3 jour", "detail": "Signal récent : charge élevée avec fatigue ressentie."})
+                else:
+                    alertes.append({"niveau": "ok", "titre": "Dissociation Forme vs Charge", "valeur": "Cohérent", "detail": "Aucun empilement critique charge/fatigue sur les 3 derniers jours."})
+
+    # 5. Récurrence anatomique sur 7 jours
+    date_lim_7 = pd.to_datetime(date.today()) - timedelta(days=6)
+    compteur_zones = {}
+
+    def compter_zones(df, col_d, col_z):
+        if df.empty or col_d not in df.columns or col_z not in df.columns:
+            return
+        tmp = df.copy()
+        tmp["Date_dt"] = pd.to_datetime(tmp[col_d], errors="coerce")
+        tmp = tmp[tmp["Date_dt"] >= date_lim_7]
+        for val in tmp[col_z].dropna().astype(str):
+            if val.strip() in ["", "Aucune", "RAS", "N/C"]:
+                continue
+            for z in [x.strip() for x in val.split(",")]:
+                if z and z not in ["Aucune", "RAS", "N/C"]:
+                    compteur_zones[z] = compteur_zones.get(z, 0) + 1
+
+    col_z_matin = "Où" if "Où" in df_forme.columns else "Zones_Douleur"
+    col_z_soir = "Localisation de la gêne" if "Localisation de la gêne" in df_soir.columns else "Zones_Douleur_Soir"
+    compter_zones(df_forme, "Date", col_z_matin)
+    compter_zones(df_soir, "Date", col_z_soir)
+
+    zones_rouges = {k: v for k, v in compteur_zones.items() if v >= 3}
+    zones_oranges = {k: v for k, v in compteur_zones.items() if v == 2}
+    if zones_rouges:
+        detail_z = ", ".join([f"{k} ({v}x)" for k, v in zones_rouges.items()])
+        alertes.append({"niveau": "rouge", "titre": "Récurrence Anatomique (7j)", "valeur": f"{len(zones_rouges)} zone(s)", "detail": f"Signal répété ≥ 3 fois en 7j : {detail_z}."})
+    elif zones_oranges:
+        detail_z = ", ".join([f"{k} ({v}x)" for k, v in zones_oranges.items()])
+        alertes.append({"niveau": "orange", "titre": "Récurrence Anatomique (7j)", "valeur": f"{len(zones_oranges)} zone(s)", "detail": f"Zone à surveiller (2 fois en 7j) : {detail_z}."})
+    else:
+        alertes.append({"niveau": "ok", "titre": "Récurrence Anatomique (7j)", "valeur": "RAS", "detail": "Aucune zone signalée de façon répétée sur 7 jours."})
+
+    # 6. Dérive RPE / Strain
+    if not df_seances.empty and "Whoop_Strain" in df_seances.columns and "RPE" in df_seances.columns:
+        dr = df_seances.copy()
+        dr["Date_dt"] = pd.to_datetime(dr["Date"], errors="coerce")
+        dr["RPE"] = pd.to_numeric(dr["RPE"].astype(str).str.replace(",", "."), errors="coerce")
+        dr["Strain"] = pd.to_numeric(dr["Whoop_Strain"].astype(str).str.replace(",", "."), errors="coerce")
+        dr = dr[(dr["Strain"] > 0) & dr["Date_dt"].notna() & dr["RPE"].notna()].sort_values("Date_dt")
+        if len(dr) >= 3:
+            dr["Ecart"] = dr["RPE"] - (dr["Strain"] / 21.0 * 10.0)
+            derniers_3 = dr["Ecart"].tail(3)
+            if (derniers_3 > 1.5).all():
+                alertes.append({"niveau": "orange", "titre": "Dérive RPE vs Strain", "valeur": f"+{derniers_3.mean():.1f}", "detail": "RPE nettement au-dessus du coût cardio sur 3 séances d'affilée (fatigue périphérique/nerveuse)."})
+            else:
+                alertes.append({"niveau": "ok", "titre": "Dérive RPE vs Strain", "valeur": f"{derniers_3.mean():+.1f}", "detail": "Tolérance à l'effort cohérente sur les 3 dernières séances."})
+
+    return alertes
+
 st.markdown("<h1 style='text-align: center; color: #1E3A8A;'>🎾 Raph Tennis : Suivi de la Performance</h1>", unsafe_allow_html=True)
 st.markdown("<p style='text-align: center; color: #6B7280;'>Monitoring quotidien - Optimisation et Prévention</p>", unsafe_allow_html=True)
 st.divider()
@@ -525,7 +683,7 @@ with tab_coach:
                 key="filtre_jours_dashboard"
             )
 
-            col_k1, col_k2 = st.columns(2)
+            col_k1, col_k2 = st.columns(2, gap="large")
             with col_k1:
                 afficher_courbe_et_calcul(
                     df_forme, "Date", "Score_Forme",
@@ -540,7 +698,7 @@ with tab_coach:
                     fenetre_jours=fenetre_jours, agg="mean", exclure_zero=True, direction="haut"
                 )
 
-            col_k3, col_k4 = st.columns(2)
+            col_k3, col_k4 = st.columns(2, gap="large")
             with col_k3:
                 afficher_courbe_et_calcul(
                     df_forme, "Date", "Whoop_VFC",
@@ -553,6 +711,32 @@ with tab_coach:
                     "Charge journalière sRPE", "u",
                     fenetre_jours=fenetre_jours, agg="sum", direction="bas"
                 )
+
+            st.markdown("---")
+            st.markdown("### 🛡️ Radar Prévention Blessure (6 Indicateurs)")
+            alertes_adv = analyser_alertes_avancees(df_forme, df_seances, df_soir)
+            cols_a = st.columns(2, gap="large")
+            for i, al in enumerate(alertes_adv):
+                with cols_a[i % 2]:
+                    texte = f"**{al['titre']}** — `{al['valeur']}`\n\n{al['detail']}"
+                    if al["niveau"] == "rouge":
+                        st.error(f"🔴 {texte}")
+                    elif al["niveau"] == "orange":
+                        st.warning(f"🟠 {texte}")
+                    elif al["niveau"] == "ok":
+                        st.success(f"🟢 {texte}")
+                    else:
+                        st.info(f"ℹ️ {texte}")
+
+            alertes_actives = [a for a in alertes_adv if a["niveau"] in ("rouge", "orange")]
+            if alertes_actives:
+                if st.button("📲 Envoyer ce rapport d'alertes sur Telegram", use_container_width=True):
+                    lignes = ["🛡️ RAPPORT PRÉVENTION BLESSURE - Raph 🎾"]
+                    for a in alertes_actives:
+                        ico = "🔴" if a["niveau"] == "rouge" else "🟠"
+                        lignes.append(f"{ico} {a['titre']} ({a['valeur']}) : {a['detail']}")
+                    envoyer_telegram("\n".join(lignes))
+                    st.success("✅ Rapport envoyé sur Telegram !")
 
             st.markdown("---")
             st.markdown("## 🚨 Tableau de Bord des Alertes")
