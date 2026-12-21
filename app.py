@@ -241,6 +241,7 @@ def afficher_courbe_et_calcul(df, col_date, col_valeur, titre, unite="", fenetre
         agg=agg,
         exclure_zero=exclure_zero
     )
+    st.markdown(f"#### {titre} — {fenetre_jours} derniers jours")
     if d_filtre.empty:
         st.info(f"Pas assez de données pour {titre}.")
         return
@@ -284,10 +285,16 @@ def afficher_courbe_et_calcul(df, col_date, col_valeur, titre, unite="", fenetre
     ))
 
     fig.update_layout(
-        title=f"{titre} — {fenetre_jours} derniers jours",
-        height=320,
-        margin=dict(l=10, r=10, t=45, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        height=360,
+        margin=dict(l=12, r=18, t=16, b=70),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.22,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=11)
+        ),
         hovermode="x unified"
     )
     st.plotly_chart(fig, use_container_width=True)
