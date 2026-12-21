@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
-from datetime import date
+import numpy as np
+import plotly.graph_objects as go
+from datetime import date, timedelta
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import requests
@@ -170,6 +172,143 @@ def marquer_paye_gsheets(index_ligne):
         st.cache_data.clear()
     except Exception as e:
         st.error(f"Erreur lors du passage en Payé : {e}")
+
+# ==========================================
+# --- SUIVI INTRA-INDIVIDUEL (7j / 14j / 21j) ---
+# ==========================================
+def calculer_suivi_fenetre(df, col_date, col_valeur, fenetre_jours=7, agg="mean", exclure_zero=False):
+    if df.empty or col_date not in df.columns or col_valeur not in df.columns:
+        return pd.DataFrame(), {}
+
+    d = df.copy()
+    d["Date_dt"] = pd.to_datetime(d[col_date], errors="coerce")
+    d["Val"] = pd.to_numeric(d[col_valeur].astype(str).str.replace(",", "."), errors="coerce")
+    d = d.dropna(subset=["Date_dt", "Val"])
+    if exclure_zero:
+        d = d[d["Val"] > 0]
+    if d.empty:
+        return pd.DataFrame(), {}
+
+    if agg == "sum":
+        d = d.groupby("Date_dt", as_index=False)["Val"].sum().sort_values("Date_dt")
+    else:
+        d = d.groupby("Date_dt", as_index=False)["Val"].mean().sort_values("Date_dt")
+
+    # Baseline strictement antérieure (shift(1)) pour comparer le joueur à sa propre référence passée
+    d["Moy_Perso"] = d["Val"].rolling(fenetre_jours, min_periods=2).mean().shift(1)
+    d["Std_Perso"] = d["Val"].rolling(fenetre_jours, min_periods=2).std().shift(1)
+    d["Upper_1sd"] = d["Moy_Perso"] + d["Std_Perso"]
+    d["Lower_1sd"] = d["Moy_Perso"] - d["Std_Perso"]
+    d["Upper_2sd"] = d["Moy_Perso"] + 2 * d["Std_Perso"]
+    d["Lower_2sd"] = d["Moy_Perso"] - 2 * d["Std_Perso"]
+    d["Z_Score"] = np.where(d["Std_Perso"] > 0, (d["Val"] - d["Moy_Perso"]) / d["Std_Perso"], np.nan)
+
+    date_limite = pd.to_datetime(date.today()) - timedelta(days=fenetre_jours - 1)
+    d_filtre = d[d["Date_dt"] >= date_limite].copy()
+    if d_filtre.empty:
+        d_filtre = d.tail(fenetre_jours).copy()
+
+    vals = d_filtre["Val"].to_numpy(dtype=float)
+    moy_periode = float(np.mean(vals))
+    std_periode = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+    dernier_val = float(vals[-1])
+    dernier_z = float(d_filtre["Z_Score"].iloc[-1]) if pd.notna(d_filtre["Z_Score"].iloc[-1]) else np.nan
+    baseline_ref = float(d_filtre["Moy_Perso"].iloc[-1]) if pd.notna(d_filtre["Moy_Perso"].iloc[-1]) else moy_periode
+    delta_pct = ((dernier_val - baseline_ref) / abs(baseline_ref) * 100) if baseline_ref != 0 else np.nan
+
+    if len(vals) >= 2:
+        x = np.arange(len(vals), dtype=float)
+        pente = float(np.polyfit(x, vals, 1)[0])
+    else:
+        pente = 0.0
+
+    stats = {
+        "n": len(vals),
+        "dernier": dernier_val,
+        "moy_periode": moy_periode,
+        "std_periode": std_periode,
+        "baseline_ref": baseline_ref,
+        "z_score": dernier_z,
+        "delta_pct": delta_pct,
+        "pente": pente,
+    }
+    return d_filtre, stats
+
+def afficher_courbe_et_calcul(df, col_date, col_valeur, titre, unite="", fenetre_jours=7, agg="mean", exclure_zero=False, direction="haut"):
+    d_filtre, stats = calculer_suivi_fenetre(
+        df, col_date, col_valeur,
+        fenetre_jours=fenetre_jours,
+        agg=agg,
+        exclure_zero=exclure_zero
+    )
+    if d_filtre.empty:
+        st.info(f"Pas assez de données pour {titre}.")
+        return
+
+    fig = go.Figure()
+    if d_filtre["Upper_2sd"].notna().any():
+        fig.add_trace(go.Scatter(
+            x=pd.concat([d_filtre["Date_dt"], d_filtre["Date_dt"][::-1]]),
+            y=pd.concat([d_filtre["Upper_2sd"], d_filtre["Lower_2sd"][::-1]]),
+            fill="toself",
+            fillcolor="rgba(148, 163, 184, 0.15)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="±2 σ",
+            hoverinfo="skip"
+        ))
+    if d_filtre["Upper_1sd"].notna().any():
+        fig.add_trace(go.Scatter(
+            x=pd.concat([d_filtre["Date_dt"], d_filtre["Date_dt"][::-1]]),
+            y=pd.concat([d_filtre["Upper_1sd"], d_filtre["Lower_1sd"][::-1]]),
+            fill="toself",
+            fillcolor="rgba(37, 99, 235, 0.18)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="±1 σ",
+            hoverinfo="skip"
+        ))
+    if d_filtre["Moy_Perso"].notna().any():
+        fig.add_trace(go.Scatter(
+            x=d_filtre["Date_dt"], y=d_filtre["Moy_Perso"],
+            mode="lines",
+            line=dict(color="#1E3A8A", width=2, dash="dash"),
+            name=f"Moy. perso ({fenetre_jours}j)"
+        ))
+
+    fig.add_trace(go.Scatter(
+        x=d_filtre["Date_dt"], y=d_filtre["Val"],
+        mode="lines+markers",
+        line=dict(color="#0F172A", width=2.5),
+        marker=dict(size=7),
+        name=titre,
+        hovertemplate=f"<b>%{{x|%d/%m}}</b> : %{{y:.1f}} {unite}<extra></extra>"
+    ))
+
+    fig.update_layout(
+        title=f"{titre} — {fenetre_jours} derniers jours",
+        height=320,
+        margin=dict(l=10, r=10, t=45, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        hovermode="x unified"
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    tendance_txt = "↗ Hausse" if stats["pente"] > 0.05 else ("↘ Baisse" if stats["pente"] < -0.05 else "→ Stable")
+    z_txt = f"{stats['z_score']:+.2f} σ" if pd.notna(stats["z_score"]) else "N/C"
+    delta_txt = f"{stats['delta_pct']:+.1f}%" if pd.notna(stats["delta_pct"]) else "N/C"
+
+    if pd.notna(stats["z_score"]):
+        if direction == "haut":
+            statut_z = "🔴 Hors norme (bas)" if stats["z_score"] <= -1.5 else ("🟢 Dans sa norme" if stats["z_score"] >= -1.0 else "🟠 Vigilance")
+        else:
+            statut_z = "🔴 Hors norme (haut)" if stats["z_score"] >= 1.5 else ("🟢 Dans sa norme" if stats["z_score"] <= 1.0 else "🟠 Vigilance")
+    else:
+        statut_z = "En cours"
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Moy. période", f"{stats['moy_periode']:.1f} {unite}")
+    m2.metric("Écart-type (σ)", f"{stats['std_periode']:.1f}")
+    m3.metric("Z-score perso", z_txt, delta=delta_txt)
+    m4.metric("Tendance", tendance_txt, delta=statut_z)
 
 st.markdown("<h1 style='text-align: center; color: #1E3A8A;'>🎾 Raph Tennis : Suivi de la Performance</h1>", unsafe_allow_html=True)
 st.markdown("<p style='text-align: center; color: #6B7280;'>Monitoring quotidien - Optimisation et Prévention</p>", unsafe_allow_html=True)
@@ -370,6 +509,45 @@ with tab_coach:
 
         # --- SOUS-ONGLET 1 : DASHBOARDS & ALERTES ---
         with tab_c_dash:
+            st.markdown("## 🧬 Suivi Intra-Individuel (Joueur vs Lui-Même)")
+            fenetre_jours = st.radio(
+                "Filtre temporel & référence personnelle :",
+                [7, 14, 21],
+                horizontal=True,
+                format_func=lambda x: f"{x} jours",
+                key="filtre_jours_dashboard"
+            )
+
+            col_k1, col_k2 = st.columns(2)
+            with col_k1:
+                afficher_courbe_et_calcul(
+                    df_forme, "Date", "Score_Forme",
+                    "Score de Forme", "pts",
+                    fenetre_jours=fenetre_jours, agg="mean", direction="haut"
+                )
+            with col_k2:
+                col_rec = "Whoop_Recup" if "Whoop_Recup" in df_forme.columns else "Whoop_Score"
+                afficher_courbe_et_calcul(
+                    df_forme, "Date", col_rec,
+                    "Récupération WHOOP", "%",
+                    fenetre_jours=fenetre_jours, agg="mean", exclure_zero=True, direction="haut"
+                )
+
+            col_k3, col_k4 = st.columns(2)
+            with col_k3:
+                afficher_courbe_et_calcul(
+                    df_forme, "Date", "Whoop_VFC",
+                    "VFC / HRV", "ms",
+                    fenetre_jours=fenetre_jours, agg="mean", exclure_zero=True, direction="haut"
+                )
+            with col_k4:
+                afficher_courbe_et_calcul(
+                    df_seances, "Date", "Charge",
+                    "Charge journalière sRPE", "u",
+                    fenetre_jours=fenetre_jours, agg="sum", direction="bas"
+                )
+
+            st.markdown("---")
             st.markdown("## 🚨 Tableau de Bord des Alertes")
             col_alerte1, col_alerte2 = st.columns(2)
 
